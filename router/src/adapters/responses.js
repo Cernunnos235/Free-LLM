@@ -131,7 +131,7 @@ export async function handleResponses(cfg, body, res, ctx) {
 
   if (!chat.stream) {
     const r = await collect(gen);
-    if (!r.meta) return;
+    if (!r.meta || ctx.signal?.aborted) return;
     for (const t of r.tools) t.id ||= 'call_' + uid('', 20);
     const out = baseResponse(respId, body, `${r.meta.provider}/${r.meta.model}`, 'completed');
     if (r.text) out.output.push({ type: 'message', id: 'msg_' + uid('', 24), status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: r.text, annotations: [], logprobs: [] }] });
@@ -202,7 +202,7 @@ export async function handleResponses(cfg, body, res, ctx) {
     res.end();
     return;
   }
-  if (!started) return;
+  if (!started || ctx.signal?.aborted) return;
   closeMsg();
   const toolList = [...tools.entries()].sort((a, b) => a[0] - b[0]).map((e) => e[1]);
   for (const t of toolList) {

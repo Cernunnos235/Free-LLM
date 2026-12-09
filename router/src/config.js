@@ -88,24 +88,57 @@ export const DEFAULTS = {
   providers: {}, // slug → { enabled, keys: [{id,label,value,added_at}], account_id, disabled_models: [] }
 };
 
+let homeHardened = false;
+
+/** chmod an existing path (no-op on Windows, for a missing file, or for someone else's). */
+function tighten(p, mode) {
+  if (process.platform === 'win32') return;
+  try {
+    if ((fs.statSync(p).mode & 0o777) !== mode) fs.chmodSync(p, mode);
+  } catch { /* not created yet: never fail a request over this */ }
+}
+
 function ensureHome() {
   fs.mkdirSync(HOME, { recursive: true, mode: 0o700 });
   fs.mkdirSync(PATHS.backups, { recursive: true, mode: 0o700 });
+  if (homeHardened) return;
+  homeHardened = true;
+  // mkdir's mode only applies when the directory is created: fix a home or a key file left
+  // world-readable by an older version (or restored from a backup), once per process.
+  tighten(PATHS.home, 0o700);
+  tighten(PATHS.backups, 0o700);
+  tighten(PATHS.masterKey, 0o600);
+  tighten(PATHS.config, 0o600);
+  tighten(PATHS.log, 0o600); // requests.jsonl
 }
 
 // ---------- encryption (AES-256-GCM) ----------
+
+/**
+ * A passphrase from FREE_LLM_MASTER_KEY is stretched with scrypt: a single SHA-256 is fast
+ * enough to brute-force offline once someone has a copy of config.json.
+ */
+function derive(secret) {
+  return crypto.scryptSync(String(secret), 'free-llm/master-key/v1', 32, { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 });
+}
+
+/** Up to 1.6.2 the passphrase was hashed with one SHA-256: still needed to read those configs. */
+function legacyDerive(secret) {
+  return crypto.createHash('sha256').update(String(secret)).digest();
+}
 
 let masterKeyCache = null;
 function masterKey() {
   if (masterKeyCache) return masterKeyCache;
   if (process.env.FREE_LLM_MASTER_KEY) {
-    masterKeyCache = crypto.createHash('sha256').update(process.env.FREE_LLM_MASTER_KEY).digest();
+    masterKeyCache = derive(process.env.FREE_LLM_MASTER_KEY);
     return masterKeyCache;
   }
   ensureHome();
   if (!fs.existsSync(PATHS.masterKey)) {
     fs.writeFileSync(PATHS.masterKey, crypto.randomBytes(32).toString('base64'), { mode: 0o600 });
   }
+  tighten(PATHS.masterKey, 0o600);
   masterKeyCache = Buffer.from(fs.readFileSync(PATHS.masterKey, 'utf8').trim(), 'base64');
   return masterKeyCache;
 }
@@ -120,9 +153,22 @@ export function encrypt(plain) {
 export function decrypt(value) {
   if (typeof value !== 'string' || !value.startsWith('enc:v1:')) return value;
   const [, , iv, tag, ct] = value.split(':');
-  const d = crypto.createDecipheriv('aes-256-gcm', masterKey(), Buffer.from(iv, 'base64'));
-  d.setAuthTag(Buffer.from(tag, 'base64'));
-  return Buffer.concat([d.update(Buffer.from(ct, 'base64')), d.final()]).toString('utf8');
+  const ivb = Buffer.from(iv, 'base64');
+  const tagb = Buffer.from(tag, 'base64');
+  const ctb = Buffer.from(ct, 'base64');
+  const open = (key) => {
+    const d = crypto.createDecipheriv('aes-256-gcm', key, ivb);
+    d.setAuthTag(tagb);
+    return Buffer.concat([d.update(ctb), d.final()]).toString('utf8');
+  };
+  try {
+    return open(masterKey());
+  } catch (e) {
+    // A value written while FREE_LLM_MASTER_KEY was still hashed with a plain SHA-256 opens
+    // with the old derivation: keep reading it instead of silently losing the key.
+    if (!process.env.FREE_LLM_MASTER_KEY) throw e;
+    return open(legacyDerive(process.env.FREE_LLM_MASTER_KEY));
+  }
 }
 
 // ---------- load / save ----------

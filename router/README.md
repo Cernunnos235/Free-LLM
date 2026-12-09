@@ -66,13 +66,17 @@ The router asks for your API keys, so here is exactly what happens to them:
 | | |
 |:---|:---|
 | 🏠 **Runs on your computer** | It's a small program on your own machine (listening on `localhost` only, by default). There is no Free-LLM server in the middle. |
-| 🔐 **Keys stored only on your computer** | In `~/.free-llm/config.json`, encrypted with AES-256-GCM. Never uploaded anywhere — not to free-llm.com, not to any cloud. No account to create. |
+| 🔐 **Keys stored only on your computer** | In `~/.free-llm/config.json`, encrypted with AES-256-GCM. The key that opens it is `~/.free-llm/master.key`, and both are readable by you only (0700/0600; `free-llm doctor` tells you if that changed). That protects a `config.json` that leaks on its own — a backup, a paste in an issue, a commit — not someone who can already read your home directory. Never uploaded anywhere — not to free-llm.com, not to any cloud. No account to create. |
 | 🎯 **Each key goes only to its own provider** | Your Groq key is only ever sent to `api.groq.com`, your Gemini key only to Google, and so on. Each key is **locked** to its provider's address the first time it's used: if that address ever changed, the router would refuse to send the key and warn you. |
 | 🙈 **No telemetry, no tracking** | Your prompts and answers go straight from your computer to the provider. The only other download is the public list of free models ([catalog.json](https://free-llm.com/catalog.json)) — that request carries no identifier, only the router version, the operating system family, the Node.js major version and how the router was installed, so a broken installer or release can be spotted (`FREE_LLM_UA=minimal` sends the version alone). The same file tells the router when a newer version is out. |
 | 🔎 **Open source, MIT** | Every line is here. Every network call is in [`src/upstream.js`](src/upstream.js) (providers) and [`src/catalog.js`](src/catalog.js) (public catalog) — check them, or watch the traffic yourself. |
 | 🧹 **Easy to remove** | Delete a key from the dashboard or with `free-llm keys remove`. Uninstall = delete `~/.free-llm`. |
 
 > Tip: you can revoke any key at any time on the provider's website — the router simply moves on to your other free providers.
+
+> Note: the Ollama-compatible `/api/*` routes take no router key, so the Ollama CLI, Zed or Open WebUI work out of the box. They answer on `localhost` only, and never to a browser: a page served from another `localhost` port (a dev server, Jupyter…) gets the same 401 as any other client that has no key.
+
+> Note: every download is checked before it runs. The one-line installer and `free-llm upgrade` compare the release with the SHA-256 published next to it (`<archive>.sha256`, or `FREE_LLM_ARCHIVE_SHA256` when you have the digest from somewhere else), unpack it themselves instead of trusting whatever `tar` is on your `PATH`, and keep the previous copy until the new one is in place. Set `FREE_LLM_REQUIRE_CHECKSUM=1` to refuse a release that publishes no digest at all.
 
 ---
 

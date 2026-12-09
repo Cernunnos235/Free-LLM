@@ -46,7 +46,8 @@ export function logRequest(cfg, entry) {
   RING.push(entry);
   noteClient(entry);
   // Count what the app saw, once per request (drafts of auto:fusion are internal).
-  if (entry.endpoint !== 'fusion-draft' && !entry.cached && Array.isArray(entry.attempts)) {
+  // 499 = the client went away: neither an answer nor a router failure, so it is not counted.
+  if (entry.endpoint !== 'fusion-draft' && !entry.cached && entry.status !== 499 && Array.isArray(entry.attempts)) {
     st.recordOutcome(entry.status === 200, entry.attempts.filter((x) => !x.ok).length);
   }
   if (RING.length > RING_MAX) RING.shift();
@@ -55,7 +56,7 @@ export function logRequest(cfg, entry) {
     const line = JSON.stringify(entry) + '\n';
     if (!logBytes) { try { logBytes = fs.statSync(PATHS.log).size; } catch { logBytes = 0; } }
     if (logBytes > 5 * 1024 * 1024) { fs.renameSync(PATHS.log, PATHS.log + '.1'); logBytes = 0; }
-    fs.appendFileSync(PATHS.log, line);
+    fs.appendFileSync(PATHS.log, line, { mode: 0o600 }); // the log describes what you asked: owner-only
     logBytes += line.length;
   } catch { /* logging must never break a request */ }
 }
@@ -495,18 +496,20 @@ export async function* runChat(cfg, req, ctx = {}) {
     let maxTok = maxTokensFor(req, t);
     for (let sub = 0; sub < 4; sub++) {
       const t0 = Date.now();
+      let upstream = null;
+      let it = null;
       try {
         const body = buildBody(req, t, { strict, stream: streamUp, dropImages, maxTokens: maxTok });
-        const { events, headers } = await callChat(t, body, {
+        upstream = await callChat(t, body, {
           signal: ctx.signal,
           timeoutMs: (cfg.request_timeout_s || 300) * 1000,
           connectTimeoutMs: (cfg.first_token_timeout_s || 60) * 1000,
           hasTools: req._hasTools,
           hasImages: req._hasImages && !dropImages,
         });
-        st.recordRateHeaders(slug, t.key.id, headers);
+        st.recordRateHeaders(slug, t.key.id, upstream.headers);
         // Pull events until the first meaningful one: only then are we committed.
-        const it = events[Symbol.asyncIterator]();
+        it = upstream.events[Symbol.asyncIterator]();
         const buffered = [];
         let meaningful = false;
         let ttft = null;
@@ -551,6 +554,13 @@ export async function* runChat(cfg, req, ctx = {}) {
             yield* handle(value);
           }
         } catch (e) {
+          // The client hung up (Esc in a coding agent, closed tab): that says nothing about the
+          // provider, so it is logged as 499 and must not park a model that works.
+          if (e.kind === 'aborted' || ctx.signal?.aborted) {
+            log.status = 499; log.error = 'client disconnected'; log.ms = Date.now() - started;
+            logRequest(cfg, log);
+            return;
+          }
           // Mid-stream failure: we can't switch provider any more — tell the client.
           st.recordFailure(slug, t.model.id, t.key.id, e.kind || 'network', { message: e.message });
           log.status = 502; log.error = `stream interrupted: ${e.message}`; log.ms = Date.now() - started;
@@ -604,6 +614,14 @@ export async function* runChat(cfg, req, ctx = {}) {
         if (kind === 'gone') { tries--; perProvider[slug]--; }
         if (kind === 'context' && ++contextFails <= 12) tries--;
         break;
+      } finally {
+        // Free the provider connection and the timers even when this attempt is abandoned
+        // (empty answer, first-token timeout, failover): an orphan generator keeps its socket
+        // open until the request timeout, and its abort listener with it.
+        if (upstream) {
+          upstream.abort();
+          try { await it.return(); } catch { /* already finished */ }
+        }
       }
     }
     // Three different providers rejecting the same request → it's the request.

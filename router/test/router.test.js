@@ -282,6 +282,66 @@ test('first-token timeout fails over', async () => {
   assert.ok(Date.now() - t0 < 2900);
 });
 
+test('a provider stream abandoned after its headers is closed, not kept open', async () => {
+  await post('/admin/api/models/toggle', { provider: 'alpha', model: 'slow-model', enabled: true });
+  await settings({ chain: ['alpha/slow-model', 'beta/ok-model'], strategy: 'order', first_token_timeout_s: 2 });
+  await post('/admin/api/reset-cooldowns', {}); // the tests above may have left a cooldown behind
+  // "STALL": the provider takes the request, then goes silent. Only the 300 s request timeout
+  // would end that stream, so the router has to close it itself when it moves to the next model.
+  const r = await post('/v1/chat/completions', { model: 'auto', messages: [{ role: 'user', content: 'STALL' }] });
+  assert.equal(r.json.choices[0].message.content, 'Hello from ok-model');
+  await new Promise((done) => setTimeout(done, 300));
+  assert.ok(mock.closedEarly.some((c) => c.stall), 'the abandoned provider stream must be closed when the router moves on');
+});
+
+test('a client that hangs up mid-answer does not park the provider', async () => {
+  const st = await import('../src/state.js');
+  const { loadConfig, providerKeys } = await import('../src/config.js');
+  const cfg = loadConfig();
+  const keyId = providerKeys(cfg, 'alpha', `127.0.0.1:${mock.port}`)[0].id;
+  await settings({ chain: ['alpha/ok-model'], strategy: 'order' });
+  await post('/admin/api/reset-cooldowns', {});
+  assert.equal(st.unavailableReason('alpha', 'ok-model', keyId), null);
+  const asked = st.outcomesToday()?.asked ?? 0;
+
+  // An agent that presses Esc (or a tab that closes) while the answer is streaming.
+  const ac = new AbortController();
+  const r = await fetch(base + '/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` },
+    body: JSON.stringify({ model: 'auto', stream: true, messages: [{ role: 'user', content: 'HANG' }] }),
+    signal: ac.signal,
+  });
+  assert.equal(r.status, 200);
+  const reader = r.body.getReader();
+  const first = await reader.read(); // the provider has started answering
+  assert.match(new TextDecoder().decode(first.value), /partial answer/);
+  ac.abort(); // the client goes away mid-answer
+  await new Promise((done) => setTimeout(done, 300));
+
+  assert.equal(st.unavailableReason('alpha', 'ok-model', keyId), null, 'a hang-up must not put a healthy model on cooldown');
+  assert.equal(st.outcomesToday()?.asked ?? 0, asked, 'a hang-up is not counted as a failed request');
+  const logs = await fetch(base + '/admin/api/logs?n=1', { headers: { authorization: `Bearer ${KEY}` } }).then((x) => x.json());
+  assert.equal(logs.requests[0].status, 499);
+  assert.equal(logs.requests[0].error, 'client disconnected');
+});
+
+test('the key-less /api/* routes are for native clients, not for a browser page', async () => {
+  const body = JSON.stringify({ model: 'ok-model', messages: [{ role: 'user', content: 'hi' }], stream: false });
+  // A page served from localhost:<another port> (dev server, Jupyter, a local app…) sends its
+  // Origin: it must not get the router's keys and quotas without knowing the router key.
+  const page = await fetch(base + '/api/chat', {
+    method: 'POST', headers: { 'content-type': 'application/json', origin: 'http://localhost:5173', 'sec-fetch-site': 'same-site' }, body,
+  });
+  assert.equal(page.status, 401);
+  assert.equal((await fetch(base + '/api/tags', { headers: { origin: 'http://localhost:5173' } })).status, 401);
+  // A native client (Ollama CLI, Python script) sends no Origin: it still works without a key.
+  const native = await fetch(base + '/api/chat', { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+  assert.equal(native.status, 200);
+  assert.equal(native.headers.get('content-type'), 'application/json; charset=utf-8');
+  assert.equal((await fetch(base + '/api/tags')).status, 200);
+});
+
 test('dashboard is served without CORS and embeds the key only for local requests', async () => {
   const r = await fetch(base + '/');
   assert.equal(r.headers.get('access-control-allow-origin'), null);

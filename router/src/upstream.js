@@ -225,7 +225,9 @@ function extractMessage(text) {
 
 /**
  * POST {base}/chat/completions. Resolves once the provider has *accepted* the
- * request (headers OK) — returns { events (async iterator), headers }.
+ * request (headers OK) — returns { events (async iterator), headers, abort }.
+ * Call `abort()` (or close the iterator) when you stop reading: it drops the provider
+ * connection and the timers, so an abandoned answer cannot keep a socket open.
  */
 export async function callChat(target, body, { signal, timeoutMs = 300000, connectTimeoutMs = 60000, hasTools, hasImages } = {}) {
   const ctrl = new AbortController();
@@ -254,7 +256,7 @@ export async function callChat(target, body, { signal, timeoutMs = 300000, conne
   const events = ctype.includes('text/event-stream') || (body.stream && !ctype.includes('application/json'))
     ? parseSse(res, ctrl, cleanup)
     : parseJsonResponse(res, cleanup);
-  return { events, headers: res.headers, abort: () => ctrl.abort() };
+  return { events, headers: res.headers, abort: () => { try { ctrl.abort(); } catch { /* already gone */ } cleanup(); } };
 }
 
 async function* parseJsonResponse(res, cleanup) {
@@ -350,6 +352,9 @@ async function* parseSse(res, ctrl, cleanup) {
     throw new UpstreamError(/timeout/i.test(String(e?.message)) ? 'timeout' : 'network', 0, `stream interrupted: ${e?.message || e}`);
   } finally {
     cleanup();
+    // Cancelling the body (not just releasing the lock) is what actually frees the socket
+    // when the reader is abandoned instead of read to the end.
+    try { await reader.cancel(); } catch { /* the stream is already errored or closed */ }
     try { reader.releaseLock(); } catch { /* ignore */ }
   }
   yield { t: 'finish', reason: finished || (nextTool ? 'tool_calls' : 'stop') };

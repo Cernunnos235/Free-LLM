@@ -3,8 +3,8 @@
 // router already downloads: no extra request is made to find out.
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { extractTarGz, verifyDigest, digestFrom } from './archive.js';
 import { VERSION, compareVersions } from './util.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -55,9 +55,38 @@ export function updateInfo(catalogRouter) {
 }
 
 /**
+ * The SHA-256 a release archive is expected to have: FREE_LLM_ARCHIVE_SHA256 when it is set
+ * (the out-of-band, strongest case), otherwise the digest published next to the archive as
+ * `<archive>.sha256`. Returns { hex, from } or null when nothing is published.
+ */
+async function publishedDigest(url) {
+  const pinned = digestFrom(process.env.FREE_LLM_ARCHIVE_SHA256 || '');
+  if (pinned) return { hex: pinned, from: 'FREE_LLM_ARCHIVE_SHA256' };
+  const remote = /^https?:/.test(url);
+  const sidecar = remote ? `${url}.sha256` : `${url.replace(/^file:\/\//, '')}.sha256`;
+  try {
+    let text;
+    if (remote) {
+      const r = await fetch(sidecar, { redirect: 'follow', signal: AbortSignal.timeout(20000) });
+      if (!r.ok) return null;
+      text = await r.text();
+    } else {
+      text = fs.readFileSync(sidecar, 'utf8');
+    }
+    const hex = digestFrom(text);
+    return hex ? { hex, from: sidecar } : null;
+  } catch {
+    return null; // offline, no sidecar, or unreadable: handled by the caller
+  }
+}
+
+/**
  * Replace the installed files with the newest release. Only for installs made by
  * install.sh / install.ps1 (the app lives in <home>/app); other installs are
  * upgraded with their own tool. Returns { ok, version?, error? }.
+ *
+ * The download is checked against the published SHA-256 and unpacked by `archive.js`
+ * (no external `tar`, no way for an entry to land outside the temp directory).
  */
 export async function upgradeInstall({ url = process.env.FREE_LLM_TARBALL || TARBALL, root = ROOT, log = () => {} } = {}) {
   if (installMethod(root) !== 'installer') return { ok: false, error: `this copy was not installed by the installer; upgrade it with: ${upgradeHint(installMethod(root))}` };
@@ -66,16 +95,24 @@ export async function upgradeInstall({ url = process.env.FREE_LLM_TARBALL || TAR
   const cleanup = () => { try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* ignore */ } };
   try {
     log('Downloading the newest release…');
-    const tgz = path.join(tmp, 'r.tgz');
+    let tgz;
     if (/^https?:/.test(url)) {
       const r = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(120000) });
       if (!r.ok) throw new Error(`download failed (HTTP ${r.status})`);
-      fs.writeFileSync(tgz, Buffer.from(await r.arrayBuffer()));
+      tgz = Buffer.from(await r.arrayBuffer());
     } else {
-      fs.copyFileSync(url.replace(/^file:\/\//, ''), tgz);
+      tgz = fs.readFileSync(url.replace(/^file:\/\//, ''));
     }
-    const x = spawnSync('tar', ['-xzf', tgz, '-C', tmp], { encoding: 'utf8' });
-    if (x.status !== 0) throw new Error(`could not unpack the download${x.stderr ? `: ${x.stderr.trim().split('\n')[0]}` : x.error ? `: ${x.error.message}` : ''}`);
+    const want = await publishedDigest(url);
+    if (want) {
+      verifyDigest(tgz, want.hex, 'the downloaded release');
+      log(`Checksum verified (SHA-256 ${want.hex.slice(0, 12)}…, from ${want.from}).`);
+    } else if (process.env.FREE_LLM_REQUIRE_CHECKSUM === '1') {
+      throw new Error('this release publishes no SHA-256 and FREE_LLM_REQUIRE_CHECKSUM=1 is set: refusing to install code that cannot be verified');
+    } else {
+      log('No SHA-256 published for this release: the download could not be verified.');
+    }
+    extractTarGz(tgz, tmp);
     const fresh = path.join(tmp, 'package');
     const pkg = JSON.parse(fs.readFileSync(path.join(fresh, 'package.json'), 'utf8'));
     if (pkg.name !== 'free-llm' || !fs.existsSync(path.join(fresh, 'router', 'bin', 'free-llm.js'))) throw new Error('the download is not the router archive');

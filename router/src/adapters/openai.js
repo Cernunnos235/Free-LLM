@@ -34,7 +34,7 @@ export async function handleChat(cfg, body, res, ctx) {
 
   if (!stream) {
     const r = await collect(gen);
-    if (!r.meta) return; // client went away
+    if (!r.meta || ctx.signal?.aborted) return; // client went away
     sendJson(res, 200, toChatCompletion(r, body.model), routerHeaders(r.meta));
     return;
   }
@@ -62,7 +62,7 @@ export async function handleChat(cfg, body, res, ctx) {
     else if (ev.t === 'usage') usage = ev;
     else if (ev.t === 'finish') res.write(chunk({}, ev.reason));
   }
-  if (!started) return;
+  if (!started || ctx.signal?.aborted) return; // nothing to close for a client that is gone
   if (includeUsage && usage) {
     res.write(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [], usage: { prompt_tokens: usage.in, completion_tokens: usage.out, total_tokens: usage.in + usage.out } })}\n\n`);
   }
@@ -83,7 +83,7 @@ export async function handleCompletions(cfg, body, res, ctx) {
   const created = Math.floor(Date.now() / 1000);
   if (!body.stream) {
     const r = await collect(gen);
-    if (!r.meta) return;
+    if (!r.meta || ctx.signal?.aborted) return;
     sendJson(res, 200, {
       id, object: 'text_completion', created, model: `${r.meta.provider}/${r.meta.model}`,
       choices: [{ index: 0, text: r.text, finish_reason: r.finish === 'length' ? 'length' : 'stop', logprobs: null }],
@@ -98,7 +98,7 @@ export async function handleCompletions(cfg, body, res, ctx) {
     if (ev.t === 'text') res.write(`data: ${JSON.stringify({ id, object: 'text_completion', created, model, choices: [{ index: 0, text: ev.v, finish_reason: null, logprobs: null }] })}\n\n`);
     if (ev.t === 'finish') res.write(`data: ${JSON.stringify({ id, object: 'text_completion', created, model, choices: [{ index: 0, text: '', finish_reason: ev.reason === 'length' ? 'length' : 'stop', logprobs: null }] })}\n\n`);
   }
-  if (!started) return;
+  if (!started || ctx.signal?.aborted) return;
   res.write('data: [DONE]\n\n');
   res.end();
 }

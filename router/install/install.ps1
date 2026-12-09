@@ -88,8 +88,41 @@
     Step 2 'Downloading Free-LLM Router...'
     $tgz = Join-Path $tmp 'r.tgz'
     Download $url $tgz
-    tar -xzf $tgz -C $tmp
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $tmp 'package'))) {
+
+    # Check the archive before using it. A published SHA-256 (FREE_LLM_ARCHIVE_SHA256, or the
+    # `<url>.sha256` file next to the archive) must match; with FREE_LLM_REQUIRE_CHECKSUM set,
+    # an unpublished digest is a hard stop.
+    $want = $env:FREE_LLM_ARCHIVE_SHA256
+    if ($want -and $want -match '([a-fA-F0-9]{64})') { $want = $Matches[1] } # a pasted "hex  file" line is fine
+    if (-not $want) {
+      try {
+        $sums = (Invoke-WebRequest -Uri "$url.sha256" -UseBasicParsing).Content
+        if ($sums -is [byte[]]) { $sums = [Text.Encoding]::ASCII.GetString($sums) }
+        if ($sums -match '([a-fA-F0-9]{64})') { $want = $Matches[1] }
+      } catch { }
+    }
+    if ($want) {
+      $got = (Get-FileHash -Algorithm SHA256 -Path $tgz).Hash
+      if ($got -ne $want) { throw 'The router download is damaged or was tampered with (SHA-256 mismatch). Please run the installer again.' }
+      Write-Host '      SHA-256 verified.' -ForegroundColor DarkGray
+    } elseif ($env:FREE_LLM_REQUIRE_CHECKSUM) {
+      throw 'This release publishes no SHA-256 and FREE_LLM_REQUIRE_CHECKSUM is set: refusing to install code that cannot be verified.'
+    } else {
+      Write-Host '      No SHA-256 published for this release: the download could not be verified.' -ForegroundColor DarkGray
+    }
+
+    # Every entry must stay inside its own folder: an absolute path or a ".." in a member name
+    # would let a hostile archive write outside the installation directory.
+    $names = & tar -tzf $tgz
+    if ($LASTEXITCODE -ne 0) { throw 'Could not read the download (tar.exe is part of Windows 10 version 1803 and newer).' }
+    $bad = $names | Where-Object { $_ -match '^/' -or $_ -match '^[A-Za-z]:' -or $_ -match '(^|/)\.\.(/|$)' } | Select-Object -First 1
+    if ($bad) { throw "The router download contains an entry outside its own folder ($bad). Refusing to unpack it." }
+    $links = & tar -tvzf $tgz | Where-Object { $_ -match '^[lhbcp]' } | Select-Object -First 1
+    if ($links) { throw 'The router download contains a link or a device. Refusing to unpack it.' }
+    $stage = Join-Path $tmp 'x'
+    New-Item -ItemType Directory -Force -Path $stage | Out-Null
+    & tar -xzf $tgz -C $stage
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $stage 'package'))) {
       throw 'Could not unpack the download (tar.exe is part of Windows 10 version 1803 and newer).'
     }
     # Stop a router that is running from the old files, so they can be replaced.
@@ -98,8 +131,15 @@
     if (Test-Path $oldCli) {
       try { $s = (& $nodeExe $oldCli status 2>$null | Out-String); if ($s -match 'running' -and $s -notmatch 'not running') { $wasRunning = $true; & $nodeExe $oldCli stop 2>$null | Out-Null; Start-Sleep -Seconds 1 } } catch {}
     }
-    if (Test-Path $app) { Remove-Item -Recurse -Force $app }
-    Move-Item (Join-Path $tmp 'package') $app
+    # Put the new copy in place, keeping the old one until the new one is there: if anything
+    # fails in between, the previous version is put back instead of leaving nothing to run.
+    $oldApp = Join-Path $root 'app.old'
+    if (Test-Path $oldApp) { Remove-Item -Recurse -Force $oldApp -ErrorAction SilentlyContinue }
+    $hadOld = Test-Path $app
+    if ($hadOld) { Move-Item $app $oldApp }
+    try { Move-Item (Join-Path $stage 'package') $app }
+    catch { if ($hadOld) { Move-Item $oldApp $app -ErrorAction SilentlyContinue }; throw }
+    if ($hadOld) { Remove-Item -Recurse -Force $oldApp -ErrorAction SilentlyContinue }
     Set-Content -Path (Join-Path $app '.install-method') -Value 'installer' -Encoding ASCII
 
     # ---- 3. The `free-llm` command ----

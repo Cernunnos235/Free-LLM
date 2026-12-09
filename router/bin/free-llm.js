@@ -329,9 +329,12 @@ ${green(bold('✓ Free-LLM Router is running in the background.'))} ${dim('You c
 }
 
 async function startDaemon(cfg, { quiet = false } = {}) {
-  fs.mkdirSync(PATHS.home, { recursive: true });
+  fs.mkdirSync(PATHS.home, { recursive: true, mode: 0o700 });
   const logFile = path.join(PATHS.home, 'router.log');
-  const fd = fs.openSync(logFile, 'a');
+  const fd = fs.openSync(logFile, 'a', 0o600);
+  // The mode above only applies when the file is created: fix a log left 0644 by an older
+  // version (it holds the banner and any provider error).
+  if (process.platform !== 'win32') { try { fs.chmodSync(logFile, 0o600); } catch { /* not ours */ } }
   const args = [path.join(HERE, 'free-llm.js'), 'start'];
   if (flags.port) args.push('--port', String(flags.port));
   if (flags.host) args.push('--host', String(flags.host));
@@ -596,6 +599,14 @@ async function cmdDoctor() {
   out(bold('Free-LLM Router doctor'));
   line(major >= 18, `Node.js ${process.versions.node}`, major >= 18 ? '' : 'needs 18+');
   line(fs.existsSync(PATHS.config), 'Config file', PATHS.config);
+  // The master key sits next to the config, so the file modes are what protect both: say so
+  // rather than let "encrypted" suggest more than it does.
+  if (process.platform !== 'win32') {
+    const loose = [PATHS.home, PATHS.config, PATHS.masterKey].filter((f) => {
+      try { return (fs.statSync(f).mode & 0o077) !== 0; } catch { return false; }
+    });
+    line(!loose.length, 'Secrets readable by you only', loose.length ? `run: chmod go-rwx ${loose.join(' ')}` : PATHS.home);
+  }
   const cat = await loadCatalog(cfg).catch(() => null);
   const cs = catalogStatus();
   line(Boolean(cat), 'Model catalog', `${cs.providers} providers · ${cs.models} models · ${cs.source}${cs.last_error ? ' · last error: ' + cs.last_error : ''}`);
