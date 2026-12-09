@@ -12,6 +12,7 @@ const delta = (d, finish = null) => ({ id: 'x', object: 'chat.completion.chunk',
 
 export function startMock(catalog) {
   const calls = [];
+  const closedEarly = []; // streams the client dropped before the answer finished
   const server = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const c of req) chunks.push(c);
@@ -38,6 +39,27 @@ export function startMock(catalog) {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ object: 'list', data: [{ object: 'embedding', index: 0, embedding: [0.1, 0.2, 0.3] }], usage: { prompt_tokens: 3, total_tokens: 3 } }));
       return;
+    }
+    // Headers, then silence: the router gives up *after* the provider answered (a first-token
+    // timeout on an open stream). It must close that stream instead of leaving it until its
+    // 300 s request timeout. Tests ask for it with the content "STALL".
+    if (body.model === 'slow-model' && JSON.stringify(body.messages || []).includes('STALL')) {
+      res.on('error', () => { /* the router drops this stream on purpose */ });
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.flushHeaders();
+      const started = Date.now();
+      res.on('close', () => { if (!res.writableEnded) closedEarly.push({ model: body.model, at: Date.now() - started, stall: true }); });
+      await new Promise((r) => setTimeout(r, 3000));
+      if (res.destroyed) return;
+      return sse(res, [delta({ content: 'late' }), delta({}, 'stop')]);
+    }
+    if (JSON.stringify(body.messages || []).includes('HANG')) {
+      res.on('error', () => { /* the client hangs up on purpose */ });
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify(delta({ content: 'partial answer ' }))}\n\n`);
+      await new Promise((r) => setTimeout(r, 2000));
+      if (res.destroyed) return;
+      return sse(res, [delta({}, 'stop')]);
     }
     const m = body.model;
     const usage = { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 };
@@ -89,9 +111,11 @@ export function startMock(catalog) {
         if (!bash) return sse(res, [delta({ content: 'no Bash tool offered' }), delta({}, 'stop')]);
         return sse(res, [delta({ tool_calls: [{ index: 0, id: 'call_agent1', type: 'function', function: { name: 'Bash', arguments: JSON.stringify({ command: 'echo hello-from-tool', description: 'Print a test string' }) } }] }), delta({}, 'tool_calls')], { usage });
       }
-      case 'slow-model':
+      case 'slow-model': { // answers after 3 s: long enough to hit a first-token timeout
         await new Promise((r) => setTimeout(r, 3000));
+        if (res.destroyed) return;
         return sse(res, [delta({ content: 'late' }), delta({}, 'stop')]);
+      }
       case 'dep1-model': case 'dep2-model': case 'dep3-model': // Cloudflare's answer for a retired model (issue #55)
         res.writeHead(410, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ errors: [{ message: `AiError: Model has been deprecated: @cf/x/${m} was deprecated on 2026-11-20. See the model catalog for alternatives. (a46478f4)`, code: 5028 }], success: false, result: {}, messages: [] }));
@@ -125,5 +149,5 @@ export function startMock(catalog) {
         return sse(res, [delta({ role: 'assistant', content: '' }), delta({ content: 'Hello ' }), delta({ content: `from ${m}` }), delta({}, 'stop')], { usage });
     }
   });
-  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port, calls })));
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port, calls, closedEarly })));
 }

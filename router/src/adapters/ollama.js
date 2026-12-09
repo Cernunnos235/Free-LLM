@@ -32,7 +32,7 @@ function optionsToChat(body, chat) {
   return chat;
 }
 
-async function streamNdjson(res, gen, makeChunk, makeFinal) {
+async function streamNdjson(res, gen, makeChunk, makeFinal, ctx = {}) {
   let started = false;
   let usage = { in: 0, out: 0 };
   const t0 = process.hrtime.bigint();
@@ -48,7 +48,7 @@ async function streamNdjson(res, gen, makeChunk, makeFinal) {
     else if (ev.t === 'tool_args') { const t = tools.get(ev.i); if (t) t.args += ev.v; }
     else if (ev.t === 'usage') usage = ev;
   }
-  if (!started) return;
+  if (!started || ctx.signal?.aborted) return;
   const dur = Number(process.hrtime.bigint() - t0);
   const toolCalls = [...tools.values()].map((t) => ({ function: { name: t.name, arguments: parseLooseJson(t.args) ?? {} } }));
   res.write(JSON.stringify(makeFinal(usage, dur, toolCalls)) + '\n');
@@ -97,10 +97,10 @@ export async function handleOllama(cfg, path, method, body, res, ctx) {
       done: true, done_reason: 'stop', total_duration: dur, load_duration: 0, prompt_eval_count: usage.in, prompt_eval_duration: 0, eval_count: usage.out, eval_duration: dur,
     });
     if (stream) {
-      return streamNdjson(res, gen, (text) => (isChat ? { model, created_at: iso(), message: { role: 'assistant', content: text }, done: false } : { model, created_at: iso(), response: text, done: false }), final);
+      return streamNdjson(res, gen, (text) => (isChat ? { model, created_at: iso(), message: { role: 'assistant', content: text }, done: false } : { model, created_at: iso(), response: text, done: false }), final, ctx);
     }
     const r = await collect(gen);
-    if (!r.meta) return;
+    if (!r.meta || ctx.signal?.aborted) return;
     const out = final(r.usage, 0, r.tools.map((t) => ({ function: { name: t.name, arguments: parseLooseJson(t.arguments) ?? {} } })));
     if (isChat) out.message.content = r.text; else out.response = r.text;
     return sendJson(res, 200, out);

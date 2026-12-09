@@ -89,7 +89,7 @@ export async function handleMessages(cfg, body, res, ctx) {
 
   if (!chat.stream) {
     const r = await collect(gen);
-    if (!r.meta) return;
+    if (!r.meta || ctx.signal?.aborted) return;
     const content = [];
     if (r.text) content.push({ type: 'text', text: r.text });
     for (const t of r.tools) content.push({ type: 'tool_use', id: t.id, name: t.name, input: parseLooseJson(t.arguments) ?? {} });
@@ -151,7 +151,7 @@ export async function handleMessages(cfg, body, res, ctx) {
     return;
   }
   if (ping) clearInterval(ping);
-  if (!started) return;
+  if (!started || ctx.signal?.aborted) return;
   closeOpen();
   for (const t of [...tools.entries()].sort((x, y) => x[0] - y[0]).map((e) => e[1])) {
     const index = ++blockIndex;

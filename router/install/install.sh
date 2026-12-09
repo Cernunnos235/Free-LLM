@@ -89,14 +89,57 @@ fi
 # ---- 2. The router itself ----
 say "[2/3] Downloading Free-LLM Router…"
 fetch "$URL" "$TMP/r.tgz" || fail "Could not download the router from GitHub. Check your connection and run the installer again."
-tar -xzf "$TMP/r.tgz" -C "$TMP" || fail "Could not unpack the download."
-[ -d "$TMP/package" ] || fail "The download does not look like the router archive."
+
+# Check the archive before using it. A published SHA-256 (FREE_LLM_ARCHIVE_SHA256, or the
+# `<url>.sha256` file next to the archive) must match; with FREE_LLM_REQUIRE_CHECKSUM set,
+# an unpublished digest is a hard stop. Without either, the installer says so and goes on.
+WANT=$(printf '%s' "${FREE_LLM_ARCHIVE_SHA256:-}" | grep -Eo '[a-fA-F0-9]{64}' | head -n 1 | tr 'A-F' 'a-f')
+if [ -z "$WANT" ]; then
+  fetch "$URL.sha256" "$TMP/r.sha256" 2>/dev/null || true
+  [ -f "$TMP/r.sha256" ] && WANT=$(grep -Eo '[a-fA-F0-9]{64}' "$TMP/r.sha256" | head -n 1 | tr 'A-F' 'a-f')
+fi
+if [ -n "$WANT" ]; then
+  GOT=$(sha256_of "$TMP/r.tgz")
+  if [ -z "$GOT" ]; then
+    say "      (no sha256sum or shasum here: the download could not be checked)"
+  elif [ "$GOT" != "$WANT" ]; then
+    fail "The router download is damaged or was tampered with (SHA-256 mismatch). Run the installer again."
+  else
+    say "      SHA-256 verified."
+  fi
+elif [ -n "${FREE_LLM_REQUIRE_CHECKSUM:-}" ]; then
+  fail "This release publishes no SHA-256 and FREE_LLM_REQUIRE_CHECKSUM is set: refusing to install code that cannot be verified."
+else
+  say "      No SHA-256 published for this release: the download could not be verified."
+fi
+
+# Every entry must stay inside its own folder: an absolute path or a ".." in a member name
+# would let a hostile archive write outside the installation directory, and a link could point
+# anywhere (nothing the router ships needs one).
+mkdir -p "$TMP/x"
+BAD=$(tar -tzf "$TMP/r.tgz" | grep -E '^/|(^|/)\.\.(/|$)' || true)
+[ -z "$BAD" ] || fail "The router download contains an entry outside its own folder. Refusing to unpack it."
+LINKS=$(tar -tvzf "$TMP/r.tgz" | grep -E '^[lhbcp]' || true)
+[ -z "$LINKS" ] || fail "The router download contains a link or a device. Refusing to unpack it."
+tar -xzf "$TMP/r.tgz" -C "$TMP/x" || fail "Could not unpack the download."
+[ -d "$TMP/x/package" ] || fail "The download does not look like the router archive."
 WAS_RUNNING=0
 if [ -f "$APP/router/bin/free-llm.js" ] && "$NODE" "$APP/router/bin/free-llm.js" status 2>/dev/null | grep -q "running" && ! "$NODE" "$APP/router/bin/free-llm.js" status 2>/dev/null | grep -q "not running"; then
   [ -f "$ROOT/router.pid" ] && WAS_RUNNING=1
 fi
-rm -rf "$APP"
-mv "$TMP/package" "$APP"
+# Put the new copy in place, keeping the old one until the new one is there: if anything fails
+# in between, the previous version is put back instead of leaving nothing to run.
+OLD=""
+if [ -e "$APP" ]; then
+  OLD="$APP.old.$$"
+  mv "$APP" "$OLD" || fail "Could not move the previous installation out of the way."
+fi
+if mv "$TMP/x/package" "$APP"; then
+  [ -n "$OLD" ] && rm -rf "$OLD"
+else
+  [ -n "$OLD" ] && mv "$OLD" "$APP"
+  fail "Could not install the new version: the previous one was put back."
+fi
 echo installer > "$APP/.install-method"
 
 # ---- 3. The `free-llm` command ----
@@ -121,6 +164,9 @@ case ":$PATH:" in
 esac
 say ""
 [ -z "$FREE_LLM_NO_START" ] || exit 0
+# The EXIT trap does not run once the script is replaced by `exec`: clean up here.
+rm -rf "$TMP"
+trap - EXIT
 if [ "$WAS_RUNNING" = 1 ]; then
   say "A router was running in the background: restarting it on the new version…"
   "$BIN/free-llm" stop >/dev/null 2>&1 || true

@@ -386,6 +386,62 @@ test('free-llm upgrade swaps the installed files and refuses other kinds of inst
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('free-llm upgrade checks the release digest before replacing anything', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { spawnSync } = await import('node:child_process');
+  const { upgradeInstall } = await import('../src/update.js');
+  const { sha256 } = await import('../src/archive.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fl-dig-'));
+  const mk = (root, version) => {
+    fs.mkdirSync(path.join(root, 'router', 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'free-llm', version }));
+    fs.writeFileSync(path.join(root, 'router', 'bin', 'free-llm.js'), `// ${version}\n`);
+  };
+  const version = () => JSON.parse(fs.readFileSync(path.join(app, 'package.json'), 'utf8')).version;
+  const app = path.join(dir, 'home', 'app');
+  mk(app, '1.0.0');
+  fs.writeFileSync(path.join(app, '.install-method'), 'installer\n');
+  mk(path.join(dir, 'src', 'package'), '9.9.9');
+  const tgz = path.join(dir, 'free-llm.tgz');
+  assert.equal(spawnSync('tar', ['-czf', tgz, '-C', path.join(dir, 'src'), 'package']).status, 0);
+  const sidecar = path.join(`${tgz}.sha256`);
+  delete process.env.FREE_LLM_ARCHIVE_SHA256;
+
+  // A published digest that does not match: nothing is replaced.
+  fs.writeFileSync(sidecar, `${'a'.repeat(64)}  free-llm.tgz\n`);
+  let r = await upgradeInstall({ url: tgz, root: app });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /damaged or was tampered with/);
+  assert.equal(version(), '1.0.0');
+
+  // The matching digest: applied, and said so.
+  fs.writeFileSync(sidecar, `${sha256(fs.readFileSync(tgz))}  free-llm.tgz\n`);
+  const lines = [];
+  r = await upgradeInstall({ url: tgz, root: app, log: (m) => lines.push(m) });
+  assert.deepEqual(r, { ok: true, version: '9.9.9' });
+  assert.match(lines.join('\n'), /Checksum verified/);
+
+  // No published digest: a warning by default, a hard stop when checksums are required.
+  fs.rmSync(sidecar);
+  const warn = [];
+  r = await upgradeInstall({ url: tgz, root: app, log: (m) => warn.push(m) });
+  assert.equal(r.ok, true);
+  assert.match(warn.join('\n'), /could not be verified/);
+  process.env.FREE_LLM_REQUIRE_CHECKSUM = '1';
+  try {
+    const before = version();
+    r = await upgradeInstall({ url: tgz, root: app });
+    assert.equal(r.ok, false);
+    assert.match(r.error, /cannot be verified/);
+    assert.equal(version(), before);
+  } finally {
+    delete process.env.FREE_LLM_REQUIRE_CHECKSUM;
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 // ---------- 1.6.0: activity summary (request outcomes, paused providers) ----------
 test('request outcomes: served, rescued and switches are counted once per request', async () => {
   const st = await import('../src/state.js');

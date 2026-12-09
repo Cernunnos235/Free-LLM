@@ -65,6 +65,17 @@ function foreignOrigin(req) {
   try { return !['localhost', '127.0.0.1', '[::1]'].includes(new URL(o).hostname); } catch { return true; }
 }
 
+/**
+ * A browser always marks its requests (Origin, and Sec-Fetch-Site since 2020); native clients
+ * such as the Ollama CLI or a local Python script never do. The /api/* routes accept no router
+ * key, so they are reserved for those native clients: otherwise any page served from
+ * localhost:<another port> (dev server, Jupyter, a local app…) could send prompts on the
+ * user's keys and quotas without knowing the key.
+ */
+function fromBrowser(req) {
+  return Boolean(req.headers.origin) || Boolean(req.headers['sec-fetch-site']);
+}
+
 function maskKey(v) {
   if (!v) return '';
   if (v.length <= 10) return '••••';
@@ -392,16 +403,16 @@ export async function startServer({ port, host, quiet } = {}) {
         return;
       }
       // Ollama clients probe "/" and "/api/version" without auth.
-      if (cfg.ollama?.enabled !== false && (p === '/api/version' || (p === '/api/tags' && req.method === 'GET' && isLoopback(req)))) {
+      if (cfg.ollama?.enabled !== false && (p === '/api/version' || (p === '/api/tags' && req.method === 'GET' && isLoopback(req) && !fromBrowser(req)))) {
         return await handleOllama(cfg, p, req.method, {}, res, ctx);
       }
 
       // ---- auth ----
       const key = bearer(req);
       if (!key || !safeEqual(key, cfg.api_key)) {
-        // Local Ollama-style clients often can't send a key: allow them from loopback only.
-        // A browser tab on another site would send its Origin: refuse those.
-        const ollamaLocal = p.startsWith('/api/') && cfg.ollama?.enabled !== false && isLoopback(req) && isLocalHost(req) && !foreignOrigin(req);
+        // Local Ollama-style clients often can't send a key: allow them from loopback only, and
+        // only when no browser is involved (a page from localhost:<other port> must not).
+        const ollamaLocal = p.startsWith('/api/') && cfg.ollama?.enabled !== false && isLoopback(req) && isLocalHost(req) && !fromBrowser(req);
         if (!ollamaLocal) {
           return errorFor(style, res, 401, `Missing or wrong API key. Use the router key shown in the dashboard (${urls(cfg).root}) or in ${PATHS.config}.`, 'authentication_error');
         }
@@ -479,8 +490,13 @@ export async function startServer({ port, host, quiet } = {}) {
   return { server, cfg };
 }
 
-function printBanner(cfg) {
+export function printBanner(cfg) {
   const u = urls(cfg);
+  // A daemon writes this banner to ~/.free-llm/router.log: the key must not land there, so it
+  // is only printed when a human is looking at the terminal.
+  const keyLine = process.stdout.isTTY
+    ? `  API key     ${cfg.api_key}`
+    : `  API key     hidden here (this output may be logged) — see ${u.root} or: free-llm config`;
   const targets = allTargets(cfg, 'chat');
   const guest = targets.length && targets.every((t) => t.key.anonymous);
   const provs = new Set(targets.filter((t) => !t.key.anonymous).map((t) => t.provider.slug)).size;
@@ -491,7 +507,7 @@ function printBanner(cfg) {
     '',
     `  Dashboard   ${u.root}`,
     `  OpenAI API  ${u.v1}`,
-    `  API key     ${cfg.api_key}`,
+    keyLine,
     '',
     `  Catalog     ${c.providers} providers · ${c.models} models (${c.source})`,
     !targets.length

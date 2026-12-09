@@ -11,6 +11,17 @@ and the monthly [`data-YYYY.MM` releases](https://github.com/nejib1/Free-LLM/rel
 
 ## [Unreleased]
 
+### Fixed
+
+- A client that hangs up mid-answer (pressing Esc in a coding agent, closing the tab) is now logged as a client disconnect (499) instead of being charged to the provider as a network failure. Before, a healthy model was put on a 30 s–15 min cooldown and the request counted as a failed one every time an agent interrupted an answer.
+- The key-less Ollama-compatible `/api/*` routes no longer answer browser requests: they stay open to native clients (Ollama CLI, Zed, Open WebUI, scripts) on `localhost`, and refuse any request carrying an `Origin`/`Sec-Fetch-Site` header. Before, any page served from another `localhost` port (a dev server, Jupyter, a local app) could send prompts on the user's keys and quotas without knowing the router key.
+- A provider stream the router stops reading (first-token timeout, empty answer, failover) is now closed straight away. Before, the connection stayed open until the 300 s request timeout, and its abort listener with it.
+- `free-llm upgrade` and the installers verify the release against its published SHA-256 (`<archive>.sha256`, or `FREE_LLM_ARCHIVE_SHA256`) instead of unpacking whatever came back, and unpack it in-process: an archive entry can no longer land outside the target directory, and no `tar` from `PATH` is involved. `FREE_LLM_REQUIRE_CHECKSUM=1` refuses a release that publishes no digest.
+- The installers put the new copy in place before removing the old one, so a failure in between restores the previous version instead of leaving nothing to run.
+- The router key is no longer written to `~/.free-llm/router.log`: the startup banner prints it only on a terminal, and the log file is created owner-only (0600), like `requests.jsonl`.
+- `FREE_LLM_MASTER_KEY` is stretched with scrypt instead of a single SHA-256, so a copy of `config.json` cannot be brute-forced from the passphrase cheaply. Values written by an older version still decrypt.
+- A `~/.free-llm` directory or key file left world-readable by an older version is tightened to 0700/0600 when the config is loaded, and `free-llm doctor` now reports it.
+
 ## [1.6.2] - 2026-12-04
 
 ### Added
